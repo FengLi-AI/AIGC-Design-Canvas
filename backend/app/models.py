@@ -1,0 +1,62 @@
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+
+
+Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+ExecutionMode = Literal["mock", "runninghub_workflow", "runninghub_webapp", "model_api"]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class NodeField(StrictModel):
+    nodeId: Identifier
+    fieldName: Identifier
+
+
+class TemplateBinding(StrictModel):
+    execution_mode: ExecutionMode
+    runninghub_id: str | None = Field(default=None, max_length=256)
+    model_id: Identifier | None = None
+    field_mappings: dict[Identifier, NodeField] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_binding(self):
+        self.runninghub_id = (self.runninghub_id or "").strip() or None
+        if self.execution_mode == "model_api":
+            if self.model_id and self.runninghub_id and self.model_id != self.runninghub_id:
+                raise ValueError("两个绑定字段指定了不同的模型渠道。")
+            self.runninghub_id = self.model_id or self.runninghub_id
+            if not self.runninghub_id:
+                raise ValueError("请选择商业模型渠道。")
+        elif self.model_id is not None:
+            raise ValueError("仅商业模型绑定可以指定 model_id。")
+        elif self.execution_mode != "mock" and not self.runninghub_id:
+            raise ValueError("请选择真实工作流或应用编号。")
+        if self.execution_mode != "model_api" and "field_mappings" not in self.model_fields_set:
+            raise ValueError("请提供模板的字段映射。")
+        targets = [(field.nodeId, field.fieldName) for field in self.field_mappings.values()]
+        if len(targets) != len(set(targets)):
+            raise ValueError("一个节点字段只能绑定一个表单输入。")
+        return self
+
+
+class SettingsUpdate(StrictModel):
+    api_key: str | None = Field(default=None, max_length=4096)
+    base_url: str | None = None
+    mock_mode: bool | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def official_origin(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        parts = urlsplit(value.strip())
+        domains = {"runninghub.cn", "www.runninghub.cn", "runninghub.ai", "www.runninghub.ai"}
+        if (parts.scheme != "https" or parts.netloc.lower() not in domains
+                or parts.query or parts.fragment or parts.path not in ("", "/")):
+            raise ValueError("请选择 RunningHub 官方国内站或国际站的 HTTPS 地址。")
+        return "https://www." + parts.hostname.removeprefix("www.")
